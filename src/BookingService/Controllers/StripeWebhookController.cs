@@ -1,5 +1,6 @@
 using BookingService.Data;
 using BookingService.Models;
+using BookingService.RealTime;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using StackExchange.Redis;
@@ -9,8 +10,11 @@ namespace BookingService.Controllers;
 
 [ApiController]
 [Route("webhooks/stripe")]
-public class StripeWebhookController(BookingDbContext db, IConnectionMultiplexer redis, IConfiguration config)
-    : ControllerBase
+public class StripeWebhookController(
+    BookingDbContext db,
+    IConnectionMultiplexer redis,
+    IConfiguration config,
+    SeatUpdatePublisher seatUpdates) : ControllerBase
 {
     [HttpPost]
     public async Task<IActionResult> Handle()
@@ -47,14 +51,26 @@ public class StripeWebhookController(BookingDbContext db, IConnectionMultiplexer
             return Ok();
         }
 
-        var booking = await db.Bookings.FirstOrDefaultAsync(b => b.Id == bookingId);
+        // Atomic claim: the WHERE clause + conditional update run as one statement
+        // at the database level, so of two near-simultaneous deliveries for the
+        // same event (Stripe's "at least once" semantics, or any other duplicate
+        // delivery), only the one that actually flips InProgress -> Confirmed gets
+        // claimedRows == 1; the other sees 0 and stops here. A plain "read Status,
+        // check it, then write" (the previous version of this code) can't
+        // guarantee that — both requests can read InProgress before either
+        // commits, and both proceed to double-process the same payment.
+        var claimedRows = await db.Bookings
+            .Where(b => b.Id == bookingId && b.Status != BookingStatus.Confirmed)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(b => b.Status, BookingStatus.Confirmed));
 
-        if (booking is null || booking.Status == BookingStatus.Confirmed)
+        if (claimedRows == 0)
         {
-            // Already handled (Stripe may deliver the same event more than once)
-            // or refers to a booking we don't know about — either way, nothing to do.
+            // Already handled by a concurrent/duplicate delivery, or refers to a
+            // booking we don't know about — either way, nothing left to do.
             return Ok();
         }
+
+        var booking = await db.Bookings.AsNoTracking().FirstAsync(b => b.Id == bookingId);
 
         var ticketIds = await db.BookingTickets
             .Where(bt => bt.BookingId == booking.Id)
@@ -71,8 +87,12 @@ public class StripeWebhookController(BookingDbContext db, IConnectionMultiplexer
             ticket.UserId = booking.UserId;
         }
 
-        booking.Status = BookingStatus.Confirmed;
         await db.SaveChangesAsync();
+
+        foreach (var ticket in tickets)
+        {
+            seatUpdates.Publish(ticket.EventId, ticket.Id, "Booked");
+        }
 
         var redisDb = redis.GetDatabase();
         foreach (var ticketId in ticketIds)

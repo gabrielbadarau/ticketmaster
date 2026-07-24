@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using BookingService;
 using BookingService.Data;
+using BookingService.RealTime;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
@@ -48,6 +49,8 @@ builder.Services.AddSingleton<IStripeClient>(new StripeClient(builder.Configurat
 builder.Services.AddScoped<PaymentIntentService>();
 
 builder.Services.AddHostedService<QueueAdmissionService>();
+
+builder.Services.AddSingleton<SeatUpdatePublisher>();
 
 builder.Services.AddHealthChecks();
 

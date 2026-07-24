@@ -2,6 +2,7 @@ using BookingService.Data;
 using BookingService.Dtos;
 using BookingService.Extensions;
 using BookingService.Models;
+using BookingService.RealTime;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -13,7 +14,11 @@ namespace BookingService.Controllers;
 [ApiController]
 [Route("[controller]")]
 [Authorize]
-public class BookingsController(BookingDbContext db, IConnectionMultiplexer redis, PaymentIntentService payments) : ControllerBase
+public class BookingsController(
+    BookingDbContext db,
+    IConnectionMultiplexer redis,
+    PaymentIntentService payments,
+    SeatUpdatePublisher seatUpdates) : ControllerBase
 {
     private static readonly TimeSpan LockTtl = TimeSpan.FromMinutes(10);
 
@@ -84,6 +89,11 @@ public class BookingsController(BookingDbContext db, IConnectionMultiplexer redi
 
         db.Bookings.Add(booking);
         await db.SaveChangesAsync();
+
+        foreach (var ticket in tickets)
+        {
+            seatUpdates.Publish(ticket.EventId, ticket.Id, "Reserved");
+        }
 
         return new ReserveBookingResponse(booking.Id);
     }
