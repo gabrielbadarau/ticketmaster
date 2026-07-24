@@ -51,6 +51,7 @@ builder.Services.AddScoped<PaymentIntentService>();
 builder.Services.AddHostedService<QueueAdmissionService>();
 
 builder.Services.AddSingleton<SeatUpdatePublisher>();
+builder.Services.AddHostedService<TicketLockExpiryListener>();
 
 builder.Services.AddHealthChecks();
 

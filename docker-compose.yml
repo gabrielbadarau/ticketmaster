@@ -15,6 +15,11 @@ services:
 
   redis:
     image: redis:8
+    # notify-keyspace-events "Ex" enables keyevent notifications (E) for expired
+    # keys (x) -- required so BookingService's TicketLockExpiryListener can
+    # detect a reservation's ticket-lock:{ticketId} key timing out, instead of
+    # it just silently disappearing with nobody told.
+    command: ["redis-server", "--notify-keyspace-events", "Ex"]
     ports:
       - "6379:6379"
 
