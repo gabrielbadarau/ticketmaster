@@ -7,6 +7,11 @@ using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// The appsettings.json "Console:FormatterOptions:IncludeScopes" config key
+// alone did not actually turn scopes on when tested empirically -- configuring
+// it directly in code is what reliably works.
+builder.Logging.AddSimpleConsole(options => options.IncludeScopes = true);
+
 // Add services to the container.
 
 builder.Services.AddControllers();
@@ -43,6 +48,26 @@ if (app.Environment.IsDevelopment())
     var db = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
     await db.Database.MigrateAsync();
 }
+
+const string CorrelationIdHeader = "X-Correlation-Id";
+
+// Reads the id the Gateway generated (or preserved) for this request. Also
+// generates its own if missing entirely -- this service is still directly
+// reachable on its own port, not only through the Gateway, so it can't
+// assume the header is always there.
+app.Use(async (context, next) =>
+{
+    var correlationId = context.Request.Headers.TryGetValue(CorrelationIdHeader, out var existing)
+        ? existing.ToString()
+        : Guid.NewGuid().ToString();
+
+    context.Response.Headers[CorrelationIdHeader] = correlationId;
+
+    using (app.Logger.BeginScope("CorrelationId:{CorrelationId}", correlationId))
+    {
+        await next(context);
+    }
+});
 
 app.UseHttpsRedirection();
 
