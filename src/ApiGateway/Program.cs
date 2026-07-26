@@ -1,6 +1,8 @@
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 
+const string CorrelationIdHeader = "X-Correlation-Id";
+
 var builder = WebApplication.CreateBuilder(args);
 
 // The appsettings.json "Console:FormatterOptions:IncludeScopes" config key
@@ -38,12 +40,34 @@ builder.Services.AddRateLimiter(options =>
     };
 });
 
+// No frontend exists yet -- allowed origins are just the common local React
+// dev server ports (Vite, Create React App) until a real one picks a port.
+// Only origins listed here can read a response's *body* via JS; the browser
+// enforces that client-side based on the Access-Control-Allow-Origin header
+// this policy controls.
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+
+builder.Services.AddCors(options =>
+{
+    options.AddDefaultPolicy(policy =>
+    {
+        policy.WithOrigins(allowedOrigins)
+            .AllowAnyHeader() // needed for Authorization: Bearer ... and Content-Type: application/json
+            .AllowAnyMethod()
+            // Lets frontend JS read this specific response header -- browsers
+            // hide all but a small "safe" set of response headers from JS by
+            // default, and X-Correlation-Id isn't one of them.
+            .WithExposedHeaders(CorrelationIdHeader);
+        // No AllowCredentials(): auth here is a bearer token the client sends
+        // explicitly, not a cookie the browser attaches automatically, so
+        // there's nothing that needs credentialed-CORS mode.
+    });
+});
+
 builder.Services.AddReverseProxy()
     .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
 
 var app = builder.Build();
-
-const string CorrelationIdHeader = "X-Correlation-Id";
 
 // The entry point for correlation ids: preserve one if the caller already
 // sent it (lets an automated test or another system pass its own id
@@ -77,6 +101,13 @@ app.Use(async (context, next) =>
         await next(context);
     }
 });
+
+// Before the rate limiter: CORS preflight (OPTIONS) requests are just the
+// browser asking permission, not a real call a client is making on purpose --
+// they shouldn't eat into a legitimate client's rate-limit budget, and
+// UseCors() short-circuits a preflight itself, so it never even reaches
+// YARP/the backend.
+app.UseCors();
 
 app.UseRateLimiter();
 
