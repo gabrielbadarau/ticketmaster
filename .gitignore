@@ -12,6 +12,10 @@ obj/
 ## macOS
 .DS_Store
 
+## scripts/start-all.sh output
+logs/
+scripts/.pids/
+
 ## Node (future React frontend)
 node_modules/
 dist/

@@ -1,0 +1,183 @@
+# Ticketmaster Clone
+
+A Ticketmaster-style ticket booking platform, built as a learning project for **.NET and system design**. Follows the [HelloInterview Ticketmaster breakdown](https://www.hellointerview.com/learn/system-design/problem-breakdowns/ticketmaster) as its reference spec — functional/non-functional requirements, data model, and the deep dives (booking concurrency, real-time seat updates, search) all come from there unless noted as a deliberate deviation.
+
+Local-only, zero-cost: everything runs on your own machine via Docker, no cloud services required.
+
+## Tech stack
+
+- **.NET 10** — ASP.NET Core Web API, 4 services
+- **PostgreSQL** — primary datastore, shared across services
+- **Redis** — distributed locks (ticket reservations), the virtual waiting queue, keyspace-notification-driven events
+- **Elasticsearch** — full-text event search, kept in sync with Postgres via CDC (logical replication)
+- **Stripe** (test mode) — payment processing
+- **YARP** — the API Gateway's reverse proxy
+
+## Architecture
+
+```
+                        ┌──────────────┐
+   Browser / curl ─────▶│  API Gateway │  :5269
+                        │    (YARP)    │
+                        └──────┬───────┘
+              ┌────────────────┼────────────────┐
+              ▼                ▼                ▼
+       ┌─────────────┐  ┌─────────────┐  ┌─────────────┐
+       │Event Service│  │  Booking    │  │Auth Service │
+       │   :5049     │  │  Service    │  │   :5003     │
+       │             │  │   :5290     │  │             │
+       └──────┬──────┘  └──────┬──────┘  └──────┬──────┘
+              │                │                │
+              ▼                ▼                ▼
+       ┌────────────────────────────────────────────┐
+       │         PostgreSQL (shared database)        │
+       └────────────────────────────────────────────┘
+              │                │
+              ▼                ▼
+       ┌─────────────┐  ┌─────────────┐       ┌────────┐
+       │Elasticsearch│  │    Redis    │       │ Stripe │
+       │ (search idx)│  │(locks/queue)│       │  (API) │
+       └─────────────┘  └─────────────┘       └────────┘
+```
+
+| Service | Port | Responsibility |
+|---|---|---|
+| **API Gateway** | 5269 | Routing (YARP), rate limiting, active health checks, CORS, correlation ids |
+| **Auth Service** | 5003 | Register/login, issues RSA-signed (RS256) JWTs |
+| **Event Service** | 5049 | Event/venue/performer read model, full-text search (Elasticsearch + CDC) |
+| **Booking Service** | 5290 | Reservation + purchase flow, Redis locks, Stripe integration, virtual waiting queue, real-time seat updates (SSE), JWT-protected |
+
+All four are independent ASP.NET Core processes — there's no persistent "server," each is only reachable while its own `dotnet run` is alive.
+
+## Features
+
+- **Event search** — keyword + date-range search backed by Elasticsearch, kept live-synced with Postgres via logical replication (CDC), not batch reindexing
+- **Booking with real concurrency control** — Redis `SET NX EX` locks prevent double-booking a ticket; Stripe webhook (not the client) is the actual source of truth for confirming a sale
+- **Virtual waiting queue** — Redis sorted sets, a background admission loop lets users through in order for events that opt in
+- **Real-time seat updates** — Server-Sent Events push `Reserved` / `Booked` / `Available` status changes live to anyone watching an event's seat map, including detecting reservation timeouts via Redis keyspace notifications
+- **JWT auth with asymmetric signing** — RSA (RS256), not a shared secret; only Auth Service ever holds the private key
+- **API Gateway** — YARP-based routing, per-IP rate limiting, active health checks across backends, CORS, request correlation ids for cross-service log tracing
+- **Interactive API docs** — Scalar (`/scalar/v1`) on each backend service, generated live from the running app
+
+## Prerequisites
+
+- [.NET 10 SDK](https://dotnet.microsoft.com/download)
+- Docker (this project uses [Rancher Desktop](https://rancherdesktop.io/) locally, but Docker Desktop or any Docker-compatible engine works)
+- [Stripe CLI](https://stripe.com/docs/stripe-cli) (only needed to test the payment flow end-to-end) + a free Stripe account in test mode
+- `openssl` (only needed if generating a new JWT signing key pair — see below)
+
+## Getting started
+
+### 1. Start infrastructure
+
+```bash
+docker compose up -d postgres redis elasticsearch
+```
+
+Only needed once per reboot/container restart — these stay up in the background afterward.
+
+### 2. Restore EF Core tooling
+
+```bash
+dotnet tool restore
+```
+
+### 3. Set up secrets
+
+Two services need local secrets that are **never committed to the repo**:
+
+**Auth Service** — the RSA private key used to sign JWTs:
+```bash
+cd src/AuthService
+dotnet user-secrets init   # only if not already initialized
+dotnet user-secrets set "Auth:JwtPrivateKey" "$(cat /path/to/private.pem)"
+```
+The matching **public** key already lives committed in `src/BookingService/appsettings.json` (`Auth:JwtPublicKey`) — safe to publish, since a public key can only verify a token, never forge one. If you don't have the original private key (e.g. setting this up fresh on a different machine), generate a **new pair** and update *both* sides so they match:
+```bash
+openssl genrsa -out private.pem 2048
+openssl rsa -in private.pem -pubout -out public.pem
+# paste private.pem's contents into Auth Service's user secret above
+# paste public.pem's contents into BookingService/appsettings.json's Auth:JwtPublicKey
+```
+
+**Booking Service** — your own Stripe test-mode keys:
+```bash
+cd src/BookingService
+dotnet user-secrets init   # only if not already initialized
+dotnet user-secrets set "Stripe:SecretKey" "sk_test_..."
+dotnet user-secrets set "Stripe:WebhookSecret" "whsec_..."
+```
+The webhook secret comes from running `stripe listen` (see below) — it prints one each time, usually stable across restarts.
+
+### 4. Run the services
+
+**Quick start — one command for everything** (infra + all four services):
+```bash
+./scripts/start-all.sh
+```
+Starts Postgres/Redis/Elasticsearch, then Auth/Event/Booking/Gateway in order, each logging to its own file under `logs/` (gitignored). Prints a health-check summary when done. Safe to re-run — it kills anything already on those ports first, so it never leaves a stale build silently serving old code. Stop everything with:
+```bash
+./scripts/stop-all.sh
+```
+This only stops the four .NET services — Postgres/Redis/Elasticsearch are left running (they're meant to stay up across sessions); `docker compose down` if you actually want those stopped too.
+
+**Or, run services individually** — each from its own folder, in its own terminal, useful when actively working on just one:
+```bash
+cd src/EventService && dotnet run     # http://localhost:5049
+cd src/BookingService && dotnet run   # http://localhost:5290
+cd src/AuthService && dotnet run      # http://localhost:5003
+cd src/ApiGateway && dotnet run       # http://localhost:5269
+```
+
+Migrations apply automatically on startup in Development for Event, Booking, and Auth Service — no manual `dotnet ef database update` needed. The Gateway needs the other three already running to actually proxy anywhere. To use Booking Service's protected endpoints, Auth Service needs to be running too, so you can register/log in and get a token.
+
+To test the payment flow end-to-end, also run, in its own terminal:
+```bash
+stripe listen --forward-to localhost:5290/webhooks/stripe
+```
+Without this, payments still succeed on Stripe's side, but the booking never gets confirmed locally — that only happens via the webhook.
+
+Leave terminals running while testing; `Ctrl+C` to stop. VS Code's Run/Debug panel (`F5`) works too — pick which project to launch, since there's more than one.
+
+## Testing the API
+
+**Interactive docs (Scalar)** — the easiest way to explore and try endpoints, once a service is running:
+```
+http://localhost:5049/scalar/v1   (Event Service)
+http://localhost:5290/scalar/v1   (Booking Service)
+http://localhost:5003/scalar/v1   (Auth Service)
+```
+Each page lists every real endpoint with its parameters and response shapes, and has a built-in "Test Request" panel to fire real requests from the browser — including a spot to paste a Bearer token for Booking Service's protected endpoints (get one from Auth Service's `/scalar/v1` page first, via `POST /auth/login`).
+
+**`.http` files** — each service has one (`EventService.http`, `BookingService.http`, `AuthService.http`, `ApiGateway.http`), runnable via VS Code's [REST Client](https://marketplace.visualstudio.com/items?itemName=humao.rest-client) extension. Once the Gateway's running, prefer hitting it (`:5269`) over individual services to actually exercise the routing. `BookingService.http` has `@token` variables at the top — get real values from `AuthService.http` first.
+
+**Live seat updates**, via `curl`:
+```bash
+curl -N http://localhost:5290/seat-updates/{eventId}
+```
+Leave this open, then reserve/pay for a ticket on that event in another terminal — you'll see `Reserved` and `Booked` messages arrive live.
+
+**Plain `curl`** works anywhere, against any service directly or through the Gateway.
+
+## Project structure
+
+```
+Ticketmaster.slnx          Solution file (.NET 10's newer XML-based format)
+docker-compose.yml         Postgres, Redis, Elasticsearch
+CLAUDE.md                  Detailed build log / architecture rationale (development context)
+src/
+  ApiGateway/              YARP reverse proxy — routing, rate limiting, CORS, health checks
+  AuthService/             Register/login, JWT issuance
+  EventService/            Event/venue/performer data, search (Elasticsearch + CDC)
+  BookingService/          Reservations, payments, waiting queue, real-time seat updates
+```
+
+Each service follows the same internal shape: `Controllers/`, `Models/`, `Dtos/`, `Data/` (DbContext + migrations), `Program.cs` for startup/DI wiring.
+
+## Roadmap / not yet built
+
+- **JWKS endpoint** on Auth Service (`/.well-known/jwks.json`) — would let services fetch/cache the public key automatically instead of it being manually pasted into config
+- **React frontend** — the API is fully usable today via Scalar/curl/`.http` files, but no UI exists yet
+- **Multi-instance failover demo** — active health checks are wired up correctly, but every cluster currently has exactly one destination, so the "reroute around a dead instance" payoff isn't observable yet
+
+See `CLAUDE.md` for the full build history, every design decision's reasoning, and known limitations in more depth.
