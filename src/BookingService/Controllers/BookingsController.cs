@@ -22,6 +22,39 @@ public class BookingsController(
 {
     private static readonly TimeSpan LockTtl = TimeSpan.FromMinutes(10);
 
+    // Ticket carries EventId/Price but not the event's name/venue -- that's
+    // Event Service's data, deliberately not duplicated here beyond what
+    // Reserve/Pay already need. A caller wanting a nicer display joins these
+    // ids against GET /events/{id} itself, same as the frontend does.
+    [HttpGet]
+    public async Task<ActionResult<IReadOnlyList<BookingSummaryResponse>>> GetMine()
+    {
+        var userId = User.GetUserId();
+
+        var bookings = await db.Bookings
+            .Where(b => b.UserId == userId)
+            .OrderByDescending(b => b.CreatedAt)
+            .Include(b => b.BookingTickets)
+            .ToListAsync();
+
+        var ticketIds = bookings.SelectMany(b => b.BookingTickets.Select(bt => bt.TicketId)).ToList();
+        var tickets = await db.Tickets
+            .Where(t => ticketIds.Contains(t.Id))
+            .ToDictionaryAsync(t => t.Id);
+
+        return bookings.Select(b => new BookingSummaryResponse(
+                b.Id,
+                b.Status,
+                b.TotalPrice,
+                b.CreatedAt,
+                b.BookingTickets.Select(bt =>
+                {
+                    var ticket = tickets[bt.TicketId];
+                    return new BookingTicketSummary(bt.TicketId, ticket.EventId, ticket.Price);
+                }).ToList()))
+            .ToList();
+    }
+
     [HttpPost("reserve")]
     public async Task<ActionResult<ReserveBookingResponse>> Reserve(ReserveBookingRequest request)
     {
