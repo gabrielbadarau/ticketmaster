@@ -163,13 +163,19 @@ Leave this open, then reserve/pay for a ticket on that event in another terminal
 
 **Grafana** (`http://localhost:3001`, anonymous admin access — no login needed) — logs (Loki) and traces (Tempo) from every service, already provisioned as datasources. Grab a response's `X-Correlation-Id` header and search for it in Grafana's Explore view to see every log line across every service for that one request; the same request's trace (including the Gateway's outbound call to whichever backend handled it) is queryable in Tempo.
 
+**Generating sample traffic for Grafana** — rather than clicking through requests by hand, run:
+```bash
+./scripts/generate-traffic.sh
+```
+Fires a realistic mix of requests through the Gateway (register/login, event search/lookup, reserve/pay, the waiting queue, and a burst that trips the rate limiter), covering 200/401/403/404/409/429 across all four services, and prints a `CorrelationId` you can paste straight into Grafana's Explore view.
+
 ## Project structure
 
 ```
 Ticketmaster.slnx          Solution file (.NET 10's newer XML-based format)
 docker-compose.yml         Postgres, Redis, Elasticsearch, Loki, Tempo, Grafana
 observability/             Loki/Tempo config, Grafana datasource provisioning
-scripts/                   start-all.sh / stop-all.sh convenience scripts
+scripts/                   start-all.sh / stop-all.sh / generate-traffic.sh convenience scripts
 CLAUDE.md                  Detailed build log / architecture rationale (development context)
 src/
   ApiGateway/              YARP reverse proxy — routing, rate limiting, CORS, health checks
