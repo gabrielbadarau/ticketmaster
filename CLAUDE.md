@@ -203,6 +203,14 @@ Configured on the API Gateway only (not on each backend individually) — it's t
 - **Worth understanding, since it can look surprising in a raw `curl` test**: CORS is enforced by the *browser*, not the server. A disallowed origin's request still gets a real `200` back with real data from `curl` — the server never rejects it. What actually changes is whether `Access-Control-Allow-Origin` is present in the response; a real browser refuses to let its own page JavaScript read the response body when that header is missing or doesn't match. Testing this with `curl` means checking for the *absence* of the header, not for a rejected request.
 - Verified live, all three cases: a preflight `OPTIONS` from an allowed origin got a `204` with the correct `Access-Control-Allow-*` headers and never touched Event Service's log at all (proving the short-circuit); a real `GET` from an allowed origin got `Access-Control-Allow-Origin` + `Access-Control-Expose-Headers: X-Correlation-Id` and genuinely reached the backend; a `GET` (and separately a preflight) from a disallowed origin came back with no `Access-Control-Allow-Origin` at all, in either case — confirming the policy actually discriminates rather than being permissive by accident.
 
+## API documentation (Scalar)
+
+`Event`, `Booking`, and `Auth` Service each get an interactive API reference at `/scalar/v1` in Development — **not** API Gateway, which has no OpenAPI document of its own (it's a pure reverse proxy, no controllers, nothing to document).
+
+- Built on **Scalar** (`Scalar.AspNetCore`), not classic Swagger UI (`Swashbuckle.AspNetCore`) — since .NET 9, Microsoft's own API project templates dropped Swashbuckle in favor of the built-in `Microsoft.AspNetCore.OpenApi` package (spec generation only, already present in every service via `AddOpenApi()`/`MapOpenApi()`) paired with a separate UI renderer, and Scalar is the one Microsoft's own docs now point to for that pairing.
+- One NuGet package + one line per service: `app.MapScalarApiReference();` placed right next to the existing `app.MapOpenApi();` inside the `if (app.Environment.IsDevelopment())` block. Scalar reads the same `openapi/v1.json` document that call already generates — no separate spec to maintain, no annotations to add to controllers.
+- Verified live in all three services: `/scalar/v1` returns the real Scalar UI (confirmed by inspecting the raw HTML, which references the actual `openapi/v1.json` for that service), and each service's underlying OpenAPI document correctly lists its own real endpoints (e.g. Booking Service's includes `/seat-updates/{eventId}`, the SSE endpoint, and `/webhooks/stripe`).
+
 ## Running the app locally
 
 The API is not a persistent service — it's only reachable while a `dotnet run` process is alive. Every time: start Postgres + Redis + Elasticsearch first, then whichever service(s) you're working on.

@@ -2,6 +2,7 @@ using Elastic.Clients.Elasticsearch;
 using EventService.Data;
 using EventService.Search;
 using Microsoft.EntityFrameworkCore;
+using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -36,6 +37,7 @@ var app = builder.Build();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    app.MapScalarApiReference();
 
     // Dev-only convenience: auto-apply pending migrations and seed test data on
     // startup. A real deployment would run migrations as a separate release step
