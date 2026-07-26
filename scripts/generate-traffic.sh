@@ -39,13 +39,13 @@ req() {
     [ -n "$cid" ] && last_correlation_id="$cid"
 }
 
-# The Gateway's dev rate limit is 5 requests / 10s per IP (see
+# The Gateway's dev rate limit is 30 requests / 10s per IP (see
 # ApiGateway/appsettings.Development.json) -- everything except the
 # deliberate burst at the end uses this paced variant so it demonstrates
 # real request/response variety instead of tripping 429 immediately.
 preq() {
     req "$@"
-    sleep 2.5
+    sleep 0.5
 }
 
 echo "==> Auth: register, duplicate register, login, wrong password"
@@ -129,7 +129,7 @@ preq POST "/queue/$event_id/join" "" "$token2"
 preq GET "/queue/$event_id/status" "" "$token2"
 
 echo "==> Rate limiter: bursting past the Gateway's per-IP limit (expect a 429 near the end)"
-for i in $(seq 1 8); do
+for i in $(seq 1 40); do
     req GET "/events/search"
 done
 
