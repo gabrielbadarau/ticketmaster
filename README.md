@@ -174,10 +174,4 @@ src/
 
 Each service follows the same internal shape: `Controllers/`, `Models/`, `Dtos/`, `Data/` (DbContext + migrations), `Program.cs` for startup/DI wiring.
 
-## Roadmap / not yet built
-
-- **JWKS endpoint** on Auth Service (`/.well-known/jwks.json`) — would let services fetch/cache the public key automatically instead of it being manually pasted into config
-- **React frontend** — the API is fully usable today via Scalar/curl/`.http` files, but no UI exists yet
-- **Multi-instance failover demo** — active health checks are wired up correctly, but every cluster currently has exactly one destination, so the "reroute around a dead instance" payoff isn't observable yet
-
 See `CLAUDE.md` for the full build history, every design decision's reasoning, and known limitations in more depth.
