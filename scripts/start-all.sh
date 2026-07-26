@@ -67,6 +67,36 @@ start_service "api-gateway" "src/ApiGateway" 5269
 echo "==> Waiting for the Gateway to come up..."
 sleep 5
 
+# Stripe CLI forwards webhook events to Booking Service -- Stripe's servers
+# can't reach localhost directly, so without this, payments still succeed on
+# Stripe's side but the booking never actually gets confirmed locally (only
+# the webhook flips Ticket.Status/Booking.Status). Optional: skipped with a
+# warning if the CLI isn't installed, since everything else works without it.
+start_stripe_listen() {
+    if ! command -v stripe &> /dev/null; then
+        echo "==> Stripe CLI not found -- skipping webhook forwarding (payments will succeed on Stripe's side but never confirm locally; see README to install)."
+        return
+    fi
+
+    # No fixed port to check like the .NET services above -- stripe listen
+    # doesn't bind one, so a stale instance has to be found by command line
+    # instead of lsof.
+    local pid
+    pid=$(pgrep -f "stripe listen --forward-to" || true)
+    if [ -n "$pid" ]; then
+        echo "    Killing stale stripe listen process (pid $pid)"
+        kill -9 $pid 2>/dev/null || true
+        sleep 1
+    fi
+
+    echo "==> Starting stripe listen (forwarding webhooks to Booking Service)..."
+    (stripe listen --forward-to localhost:5290/webhooks/stripe > "$LOG_DIR/stripe-listen.log" 2>&1) &
+    disown
+    sleep 2
+}
+
+start_stripe_listen
+
 echo ""
 echo "==> Status:"
 
@@ -87,4 +117,7 @@ echo ""
 echo "Logs:            tail -f logs/<service-name>.log"
 echo "Scalar API docs: http://localhost:5049/scalar/v1  (also :5290, :5003)"
 echo "Grafana:         http://localhost:3001  (logs in Loki, traces in Tempo)"
+if pgrep -f "stripe listen --forward-to" > /dev/null 2>&1; then
+    echo "Stripe webhooks: forwarding via stripe listen (logs/stripe-listen.log) -- payments now confirm locally"
+fi
 echo "Stop everything: ./scripts/stop-all.sh"
