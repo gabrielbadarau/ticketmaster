@@ -10,8 +10,8 @@ cd "$REPO_ROOT"
 LOG_DIR="$REPO_ROOT/logs"
 mkdir -p "$LOG_DIR"
 
-echo "==> Starting infrastructure (Postgres, Redis, Elasticsearch)..."
-docker compose up -d postgres redis elasticsearch
+echo "==> Starting infrastructure (Postgres, Redis, Elasticsearch, Loki, Tempo, Grafana)..."
+docker compose up -d postgres redis elasticsearch loki tempo grafana
 
 echo "==> Waiting for infrastructure to accept connections..."
 sleep 8
@@ -86,4 +86,5 @@ check_health "API Gateway     (routed):" "http://localhost:5269/events/search"
 echo ""
 echo "Logs:            tail -f logs/<service-name>.log"
 echo "Scalar API docs: http://localhost:5049/scalar/v1  (also :5290, :5003)"
+echo "Grafana:         http://localhost:3001  (logs in Loki, traces in Tempo)"
 echo "Stop everything: ./scripts/stop-all.sh"

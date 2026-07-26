@@ -35,6 +35,53 @@ services:
     volumes:
       - es_data:/usr/share/elasticsearch/data
 
+  # --- Observability (logs + traces, via OpenTelemetry from each service) ---
+
+  loki:
+    image: grafana/loki:3.2.0
+    command: ["-config.file=/etc/loki/loki-config.yaml"]
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./observability/loki-config.yaml:/etc/loki/loki-config.yaml
+      - loki_data:/loki
+
+  tempo:
+    image: grafana/tempo:2.6.0
+    # The image runs as a non-root user by default, which can't write into the
+    # named volume below (created root-owned). Local-only dev, so running as
+    # root to sidestep the permission mismatch is fine -- same reasoning as
+    # disabling auth on Elasticsearch/Grafana in this compose file.
+    user: "0:0"
+    command: ["-config.file=/etc/tempo/tempo-config.yaml"]
+    ports:
+      - "3200:3200"   # Tempo's own query API, used by Grafana
+      - "4317:4317"   # OTLP gRPC receiver -- where each service exports traces to
+    volumes:
+      - ./observability/tempo-config.yaml:/etc/tempo/tempo-config.yaml
+      - tempo_data:/tmp/tempo
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      # Host 3001, not 3000 -- 3000 is reserved for a future Create React App
+      # dev server (already in the Gateway's CORS allowed-origins config).
+      - "3001:3000"
+    environment:
+      # Local-only, zero-cost learning project, single developer -- real auth
+      # would just be login friction with no one else to protect this from.
+      # Same reasoning as Elasticsearch's xpack.security.enabled=false.
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+    volumes:
+      - ./observability/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml
+    depends_on:
+      - loki
+      - tempo
+
 volumes:
   postgres_data:
   es_data:
+  loki_data:
+  tempo_data:

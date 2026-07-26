@@ -1,7 +1,12 @@
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Logs;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 
 const string CorrelationIdHeader = "X-Correlation-Id";
+const string ServiceName = "ApiGateway";
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -9,6 +14,36 @@ var builder = WebApplication.CreateBuilder(args);
 // alone did not actually turn scopes on when tested empirically -- configuring
 // it directly in code is what reliably works.
 builder.Logging.AddSimpleConsole(options => options.IncludeScopes = true);
+
+// Ships logs to Loki and traces to Tempo, both via the OTLP protocol -- see
+// EventService/Program.cs for the fuller explanation. AddHttpClientInstrumentation
+// is the one addition specific to the Gateway: YARP forwards requests using
+// HttpClient internally, and that's the outbound call that creates the
+// intermediate span sitting between the Gateway's own incoming-request span
+// and the backend's -- the one we could only speculate about earlier when
+// checking TraceId/SpanId/ParentId by hand, with no way to actually see it.
+builder.Logging.AddOpenTelemetry(options =>
+{
+    options.IncludeScopes = true;
+    options.IncludeFormattedMessage = true;
+    options.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService(ServiceName));
+    options.AddOtlpExporter(otlp =>
+    {
+        otlp.Endpoint = new Uri(builder.Configuration["Otel:LokiOtlpEndpoint"] ?? "http://localhost:3100/otlp/v1/logs");
+        otlp.Protocol = OtlpExportProtocol.HttpProtobuf;
+    });
+});
+
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService(ServiceName))
+    .WithTracing(tracing => tracing
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddOtlpExporter(otlp =>
+        {
+            otlp.Endpoint = new Uri(builder.Configuration["Otel:TempoOtlpEndpoint"] ?? "http://localhost:4317");
+            otlp.Protocol = OtlpExportProtocol.Grpc;
+        }));
 
 var permitLimit = builder.Configuration.GetValue("RateLimiting:PermitLimit", 100);
 var windowSeconds = builder.Configuration.GetValue("RateLimiting:WindowSeconds", 60);

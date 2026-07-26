@@ -2,7 +2,13 @@ using Elastic.Clients.Elasticsearch;
 using EventService.Data;
 using EventService.Search;
 using Microsoft.EntityFrameworkCore;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Logs;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Scalar.AspNetCore;
+
+const string ServiceName = "EventService";
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -10,6 +16,34 @@ var builder = WebApplication.CreateBuilder(args);
 // alone did not actually turn scopes on when tested empirically -- configuring
 // it directly in code is what reliably works.
 builder.Logging.AddSimpleConsole(options => options.IncludeScopes = true);
+
+// Ships logs to Loki and traces to Tempo, both via the OTLP protocol -- no
+// collector in between, each service exports directly, proportionate to
+// running 4 local services rather than a real fleet. AddAspNetCoreInstrumentation
+// auto-creates a span per incoming request; the CorrelationId scope set by our
+// own middleware below rides along as a log attribute for free, since
+// IncludeScopes picks up whatever's on the ambient scope stack.
+builder.Logging.AddOpenTelemetry(options =>
+{
+    options.IncludeScopes = true;
+    options.IncludeFormattedMessage = true;
+    options.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService(ServiceName));
+    options.AddOtlpExporter(otlp =>
+    {
+        otlp.Endpoint = new Uri(builder.Configuration["Otel:LokiOtlpEndpoint"] ?? "http://localhost:3100/otlp/v1/logs");
+        otlp.Protocol = OtlpExportProtocol.HttpProtobuf;
+    });
+});
+
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService(ServiceName))
+    .WithTracing(tracing => tracing
+        .AddAspNetCoreInstrumentation()
+        .AddOtlpExporter(otlp =>
+        {
+            otlp.Endpoint = new Uri(builder.Configuration["Otel:TempoOtlpEndpoint"] ?? "http://localhost:4317");
+            otlp.Protocol = OtlpExportProtocol.Grpc;
+        }));
 
 // Add services to the container.
 

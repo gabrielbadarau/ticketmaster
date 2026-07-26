@@ -12,6 +12,7 @@ Local-only, zero-cost: everything runs on your own machine via Docker, no cloud 
 - **Elasticsearch** — full-text event search, kept in sync with Postgres via CDC (logical replication)
 - **Stripe** (test mode) — payment processing
 - **YARP** — the API Gateway's reverse proxy
+- **OpenTelemetry + Grafana/Loki/Tempo** — logs and traces, exported from every service
 
 ## Architecture
 
@@ -58,6 +59,7 @@ All four are independent ASP.NET Core processes — there's no persistent "serve
 - **JWT auth with asymmetric signing** — RSA (RS256), not a shared secret; only Auth Service ever holds the private key
 - **API Gateway** — YARP-based routing, per-IP rate limiting, active health checks across backends, CORS, request correlation ids for cross-service log tracing
 - **Interactive API docs** — Scalar (`/scalar/v1`) on each backend service, generated live from the running app
+- **Centralized observability** — every service exports logs and traces via OpenTelemetry into Grafana (Loki + Tempo), queryable by the same correlation id that ties a request together across services
 
 ## Prerequisites
 
@@ -71,7 +73,7 @@ All four are independent ASP.NET Core processes — there's no persistent "serve
 ### 1. Start infrastructure
 
 ```bash
-docker compose up -d postgres redis elasticsearch
+docker compose up -d postgres redis elasticsearch loki tempo grafana
 ```
 
 Only needed once per reboot/container restart — these stay up in the background afterward.
@@ -115,11 +117,11 @@ The webhook secret comes from running `stripe listen` (see below) — it prints 
 ```bash
 ./scripts/start-all.sh
 ```
-Starts Postgres/Redis/Elasticsearch, then Auth/Event/Booking/Gateway in order, each logging to its own file under `logs/` (gitignored). Prints a health-check summary when done. Safe to re-run — it kills anything already on those ports first, so it never leaves a stale build silently serving old code. Stop everything with:
+Starts all infrastructure (including Grafana/Loki/Tempo), then Auth/Event/Booking/Gateway in order, each logging to its own file under `logs/` (gitignored). Prints a health-check summary when done. Safe to re-run — it kills anything already on those ports first, so it never leaves a stale build silently serving old code. Stop everything with:
 ```bash
 ./scripts/stop-all.sh
 ```
-This only stops the four .NET services — Postgres/Redis/Elasticsearch are left running (they're meant to stay up across sessions); `docker compose down` if you actually want those stopped too.
+This only stops the four .NET services — infrastructure is left running (it's meant to stay up across sessions); `docker compose down` if you actually want it stopped too.
 
 **Or, run services individually** — each from its own folder, in its own terminal, useful when actively working on just one:
 ```bash
@@ -159,11 +161,15 @@ Leave this open, then reserve/pay for a ticket on that event in another terminal
 
 **Plain `curl`** works anywhere, against any service directly or through the Gateway.
 
+**Grafana** (`http://localhost:3001`, anonymous admin access — no login needed) — logs (Loki) and traces (Tempo) from every service, already provisioned as datasources. Grab a response's `X-Correlation-Id` header and search for it in Grafana's Explore view to see every log line across every service for that one request; the same request's trace (including the Gateway's outbound call to whichever backend handled it) is queryable in Tempo.
+
 ## Project structure
 
 ```
 Ticketmaster.slnx          Solution file (.NET 10's newer XML-based format)
-docker-compose.yml         Postgres, Redis, Elasticsearch
+docker-compose.yml         Postgres, Redis, Elasticsearch, Loki, Tempo, Grafana
+observability/             Loki/Tempo config, Grafana datasource provisioning
+scripts/                   start-all.sh / stop-all.sh convenience scripts
 CLAUDE.md                  Detailed build log / architecture rationale (development context)
 src/
   ApiGateway/              YARP reverse proxy — routing, rate limiting, CORS, health checks

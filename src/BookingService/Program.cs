@@ -5,9 +5,15 @@ using BookingService.RealTime;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Logs;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Scalar.AspNetCore;
 using StackExchange.Redis;
 using Stripe;
+
+const string ServiceName = "BookingService";
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -15,6 +21,30 @@ var builder = WebApplication.CreateBuilder(args);
 // alone did not actually turn scopes on when tested empirically -- configuring
 // it directly in code is what reliably works.
 builder.Logging.AddSimpleConsole(options => options.IncludeScopes = true);
+
+// Ships logs to Loki and traces to Tempo, both via the OTLP protocol -- see
+// EventService/Program.cs for the fuller explanation, identical here.
+builder.Logging.AddOpenTelemetry(options =>
+{
+    options.IncludeScopes = true;
+    options.IncludeFormattedMessage = true;
+    options.SetResourceBuilder(ResourceBuilder.CreateDefault().AddService(ServiceName));
+    options.AddOtlpExporter(otlp =>
+    {
+        otlp.Endpoint = new Uri(builder.Configuration["Otel:LokiOtlpEndpoint"] ?? "http://localhost:3100/otlp/v1/logs");
+        otlp.Protocol = OtlpExportProtocol.HttpProtobuf;
+    });
+});
+
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService(ServiceName))
+    .WithTracing(tracing => tracing
+        .AddAspNetCoreInstrumentation()
+        .AddOtlpExporter(otlp =>
+        {
+            otlp.Endpoint = new Uri(builder.Configuration["Otel:TempoOtlpEndpoint"] ?? "http://localhost:4317");
+            otlp.Protocol = OtlpExportProtocol.Grpc;
+        }));
 
 // Add services to the container.
 
