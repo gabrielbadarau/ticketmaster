@@ -13,14 +13,20 @@ Local-only, zero-cost: everything runs on your own machine via Docker, no cloud 
 - **Stripe** (test mode) — payment processing
 - **YARP** — the API Gateway's reverse proxy
 - **OpenTelemetry + Grafana/Loki/Tempo** — logs and traces, exported from every service
+- **React** (Vite + TypeScript) — frontend, styled with Tailwind CSS + shadcn/ui, TanStack Query for server state
 
 ## Architecture
 
 ```
-                        ┌──────────────┐
-   Browser / curl ─────▶│  API Gateway │  :5269
-                        │    (YARP)    │
-                        └──────┬───────┘
+       ┌──────────────┐
+       │   Frontend   │  :5173 (React + Vite)
+       └──────┬───────┘
+              │
+              ▼
+        ┌──────────────┐
+        │  API Gateway │  :5269
+   curl▶│    (YARP)    │
+        └──────┬───────┘
               ┌────────────────┼────────────────┐
               ▼                ▼                ▼
        ┌─────────────┐  ┌─────────────┐  ┌─────────────┐
@@ -60,11 +66,13 @@ All four are independent ASP.NET Core processes — there's no persistent "serve
 - **API Gateway** — YARP-based routing, per-IP rate limiting, active health checks across backends, CORS, request correlation ids for cross-service log tracing
 - **Interactive API docs** — Scalar (`/scalar/v1`) on each backend service, generated live from the running app
 - **Centralized observability** — every service exports logs and traces via OpenTelemetry into Grafana (Loki + Tempo), queryable by the same correlation id that ties a request together across services
+- **Frontend** — a real React app exercising every endpoint: auth, event search/browse with live SSE seat status, reserve/pay (including the Redis-lock conflict and ownership-check paths) with a server-backed "My Bookings" list, and the virtual waiting queue
 
 ## Prerequisites
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download)
 - Docker (this project uses [Rancher Desktop](https://rancherdesktop.io/) locally, but Docker Desktop or any Docker-compatible engine works)
+- [Node.js](https://nodejs.org/) + npm (only needed to run the frontend)
 - [Stripe CLI](https://stripe.com/docs/stripe-cli) (only needed to test the payment flow end-to-end) + a free Stripe account in test mode
 - `openssl` (only needed if generating a new JWT signing key pair — see below)
 
@@ -117,7 +125,7 @@ The webhook secret comes from running `stripe listen` (see below) — it prints 
 ```bash
 ./scripts/start-all.sh
 ```
-Starts all infrastructure (including Grafana/Loki/Tempo), then Auth/Event/Booking/Gateway in order, each logging to its own file under `logs/` (gitignored). Prints a health-check summary when done. Safe to re-run — it kills anything already on those ports first, so it never leaves a stale build silently serving old code. Stop everything with:
+Starts all infrastructure (including Grafana/Loki/Tempo), then Auth/Event/Booking/Gateway in order, each logging to its own file under `logs/` (gitignored). Also starts `stripe listen` automatically (needs the Stripe CLI installed and `stripe login` done once — see step 3) so payments confirm for real without a separate terminal; skipped with a warning if the CLI isn't installed. Prints a health-check summary when done. Safe to re-run — it kills anything already on those ports first, so it never leaves a stale build silently serving old code. Stop everything with:
 ```bash
 ./scripts/stop-all.sh
 ```
@@ -133,13 +141,22 @@ cd src/ApiGateway && dotnet run       # http://localhost:5269
 
 Migrations apply automatically on startup in Development for Event, Booking, and Auth Service — no manual `dotnet ef database update` needed. The Gateway needs the other three already running to actually proxy anywhere. To use Booking Service's protected endpoints, Auth Service needs to be running too, so you can register/log in and get a token.
 
-To test the payment flow end-to-end, also run, in its own terminal:
+If you're running services individually rather than via `start-all.sh`, also run this in its own terminal to test the payment flow end-to-end:
 ```bash
 stripe listen --forward-to localhost:5290/webhooks/stripe
 ```
-Without this, payments still succeed on Stripe's side, but the booking never gets confirmed locally — that only happens via the webhook.
+Without it, payments still succeed on Stripe's side, but the booking never gets confirmed locally — that only happens via the webhook.
 
 Leave terminals running while testing; `Ctrl+C` to stop. VS Code's Run/Debug panel (`F5`) works too — pick which project to launch, since there's more than one.
+
+### 5. Run the frontend
+
+```bash
+cd frontend
+npm install   # only needed once per clone, or after package.json changes
+npm run dev
+```
+Opens on `http://localhost:5173`. Needs the Gateway (and whatever it proxies to) already running — the frontend never talks to a service directly. `frontend/.npmrc` pins this folder to the public npm registry, in case your machine's global npm config points somewhere else (e.g. a corporate registry) — safe to ignore if that doesn't apply to you.
 
 ## Testing the API
 
@@ -182,6 +199,7 @@ src/
   AuthService/             Register/login, JWT issuance
   EventService/            Event/venue/performer data, search (Elasticsearch + CDC)
   BookingService/          Reservations, payments, waiting queue, real-time seat updates
+frontend/                  React + Vite + TypeScript UI, talks only to the API Gateway
 ```
 
 Each service follows the same internal shape: `Controllers/`, `Models/`, `Dtos/`, `Data/` (DbContext + migrations), `Program.cs` for startup/DI wiring.

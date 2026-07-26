@@ -14,7 +14,7 @@ Reference spec: [HelloInterview Ticketmaster breakdown](https://www.hellointervi
 - **Elasticsearch** — full-text event search, kept in sync with Postgres via CDC (logical replication)
 - **Stripe** — payment processing
 - **OpenTelemetry + Grafana/Loki/Tempo** — logs and traces, exported from every service
-- **React** — frontend, built later once the API works, mainly to exercise it
+- **React** (Vite, TypeScript) — frontend, built once the API worked, mainly to exercise it. **Tailwind CSS v4** + **shadcn/ui** (Base UI primitives, the "Nova" preset — Lucide icons, Geist font) for styling, **TanStack Query** for server state, **React Router** for pages. Talks to the API Gateway exclusively (never a service directly), same convention as the `.http` files.
 
 ## Architecture
 
@@ -50,6 +50,7 @@ Booking/reservation concurrency uses a Redis key `ticket-lock:{ticketId}` → `u
 3. **Search Service** — deliberately not split out as its own service, even now that Elasticsearch + CDC are in. `GET /events/search` lives inside Event Service instead (see below) — a known deviation from the original plan, kept simple since there's no independent-scaling need yet to justify a separate deployable. Revisit if Search's traffic/scaling profile ever genuinely diverges from Event Service's.
 4. **API Gateway** — routing done via YARP, verified end-to-end (all five route groups proxy correctly to the right service). Rate limiting done too — global, per-client-IP fixed-window limiter (`Microsoft.AspNetCore.RateLimiting`, built into ASP.NET Core since .NET 7, no extra package), `429` + `Retry-After` on rejection, verified end-to-end including the window actually resetting. Active health checks done too — YARP polls each backend's `/health` every 5s, verified via real logs (probing, `Healthy`/`Unhealthy` state transitions all observed firing correctly); see caveat below about single-destination clusters.
 5. **Auth Service** — done: `POST /auth/register` (hashes via `PasswordHasher<T>`, unique index on `Email` guarantees no duplicate accounts even under concurrent registration attempts), `POST /auth/login` (verifies, issues a JWT signed with **RSA (RS256)** — asymmetric, not a shared secret; see below). Event Service stays fully public/unauthenticated (matches the spec's "prioritize availability for searching & viewing events") — only Booking Service's mutating endpoints require a token.
+6. **Frontend** — done: a real React app (`frontend/`, see structure below) exercising every endpoint across all four services — register/login, event search + detail with live SSE seat status, reserve/pay with a Redis-lock conflict and an ownership check both reachable through it, and the virtual waiting queue (enable/join/poll). Verified live against the real running stack, not just written — including error paths (409 duplicate email, 401 wrong password, 403 queue-gated reserve, 404 unknown event) surfacing the exact backend message via toast.
 
 ## Next up (not started yet)
 
@@ -94,7 +95,7 @@ src/EventService/
 
 ```
 src/BookingService/
-  Controllers/BookingsController.cs       POST /bookings/reserve, POST /bookings/{id}/pay
+  Controllers/BookingsController.cs       GET /bookings, POST /bookings/reserve, POST /bookings/{id}/pay
   Controllers/StripeWebhookController.cs  POST /webhooks/stripe — the real source of truth for confirming a booking
   Controllers/QueueController.cs          POST /queue/{eventId}/enable, POST /queue/{eventId}/join, GET /queue/{eventId}/status
   Controllers/SeatUpdatesController.cs    GET /seat-updates/{eventId} — Server-Sent Events stream of live ticket status changes
@@ -103,11 +104,13 @@ src/BookingService/
   RealTime/TicketLockExpiryListener.cs    BackgroundService — Redis keyspace notifications, publishes "Available" when a reservation times out
   Models/                                 Booking, BookingTicket (owned), Ticket/TicketStatus (read-only view of Event Service's table)
   Extensions/ClaimsPrincipalExtensions.cs GetUserId() — reads the sub claim off the validated JWT, shared by BookingsController + QueueController
-  Dtos/                                   ReserveBookingRequest/Response, PayBookingResponse, JoinQueueResponse, QueueStatusResponse
+  Dtos/                                   ReserveBookingRequest/Response, PayBookingResponse, BookingSummaryResponse, JoinQueueResponse, QueueStatusResponse
   Data/BookingDbContext.cs                DbContext; Ticket is .ExcludeFromMigrations() since Event Service owns that table's schema
   Migrations/                             EF Core migrations, own history table __BookingServiceMigrationsHistory (kept separate from Event Service's, since both target the same physical database)
 ```
 `Program.cs`: registers `BookingDbContext` (Npgsql/Postgres), `IConnectionMultiplexer` (StackExchange.Redis, **singleton** — not scoped like `DbContext` — since the Redis connection is meant to be shared for the app's whole lifetime, not reopened per request), `IStripeClient` (also singleton, same reasoning), JWT Bearer authentication (`AddAuthentication().AddJwtBearer(...)`, validated against Auth Service's **public key** — see Auth Service structure below), and `QueueAdmissionService` (via `AddHostedService`, not `AddSingleton` — that's what actually makes the host start/stop it) via DI; auto-migrates on startup in Development (no dev-seed needed — reads `Ticket` rows that Event Service already seeded in the shared database).
+
+**`GET /bookings`** — lists the caller's own bookings (`Where(b => b.UserId == userId)`, newest first), added once a real frontend needed it rather than upfront. Returns each ticket's `EventId`/`Price` but not the event's name/venue — that's Event Service's data, and duplicating it here would repeat the same "separate deployable, no compile-time coupling" mistake this project deliberately avoids elsewhere (see `Ticket`/`TicketStatus` above); a caller wanting a nicer display joins these ids against `GET /events/{id}` itself, same as the frontend does. `BookingTicket` has no navigation property to `Ticket` (see below), so this does two queries and joins them in memory via a dictionary rather than an EF `Include`.
 
 **Auth**: `[Authorize]` on both `BookingsController` and `QueueController` (class-level) — `StripeWebhookController` deliberately has none, since Stripe calls it directly with no JWT. `Reserve`/`Join`/`Status` derive the caller's `userId` from `User.GetUserId()` instead of accepting it as input; `Pay` additionally checks `booking.UserId == User.GetUserId()` before allowing payment — being authenticated only proves *who* you are, not that you're allowed to act on *this specific* booking, so without that ownership check anyone with a valid token could pay for any booking just by knowing its id.
 - **Gotcha hit and fixed**: `FindFirstValue(JwtRegisteredClaimNames.Sub)` returned `null` even though the JWT genuinely had a `sub` claim — ASP.NET Core's JWT Bearer handler remaps standard short claim names to legacy long-form URIs by default (a holdover from WS-Federation-era claims systems), so there's no claim literally named `"sub"` after validation unless you opt out. Fixed via `options.MapInboundClaims = false;` on `JwtBearerOptions`, which keeps claim types exactly as issued.
@@ -139,7 +142,7 @@ src/BookingService/
 
 **Stripe setup** (test mode):
 - Secret key + webhook signing secret are stored via **.NET User Secrets** (`dotnet user-secrets set "Stripe:SecretKey" "sk_test_..."` / `"Stripe:WebhookSecret" "whsec_..."`, run from `src/BookingService/`) — never in `appsettings.*.json`, never committed. Requires `dotnet user-secrets init` once per project (already done — adds a `UserSecretsId` GUID to `BookingService.csproj`, which is just a pointer, not sensitive itself).
-- Local webhook delivery needs the **Stripe CLI** forwarding events to the running service, since Stripe's servers can't reach `localhost` directly: `stripe listen --forward-to localhost:5290/webhooks/stripe` (run from anywhere, needs `stripe login` once). It prints a webhook signing secret on each run — usually stable across restarts, but if webhook signature verification starts failing, re-check it matches the stored `Stripe:WebhookSecret`.
+- Local webhook delivery needs the **Stripe CLI** forwarding events to the running service, since Stripe's servers can't reach `localhost` directly: `stripe listen --forward-to localhost:5290/webhooks/stripe` (needs `stripe login` once, interactively — the one part of this `start-all.sh` now automates everything else about). It prints a webhook signing secret on each run — usually stable across restarts, but if webhook signature verification starts failing, re-check it matches the stored `Stripe:WebhookSecret`.
 - **Gotcha hit and fixed**: `PaymentIntentService` has both a parameterless constructor and one taking `IStripeClient`. Registering the Stripe client as `AddSingleton(new StripeClient(...))` (concrete type) silently left DI unable to satisfy the `IStripeClient` constructor, so it fell back to the parameterless one — resulting in a client with no API key, only failing at actual request time with a confusing "No API key provided" error. Fix: register as `AddSingleton<IStripeClient>(...)`, matching the interface the DI-resolved constructor actually asks for.
 - **Gotcha hit and fixed**: webhook signature verification failed with what looked like an invalid-signature error, but the real cause (only visible in `StripeException.Message`) was an **API version mismatch** — this Stripe account's default API version differs from what the installed `Stripe.net` package expects. Fixed by passing `throwOnApiVersionMismatch: false` to `EventUtility.ConstructEvent` — safe here since the webhook only reads a few basic, stable `PaymentIntent` fields (`Metadata`, `Id`, `Status`), not something likely to have changed shape between versions.
 - Testing without a frontend: `POST /bookings/{id}/pay` creates *and* confirms the PaymentIntent server-side using Stripe's dedicated always-succeeds test token `pm_card_visa` — this is what a real frontend's Stripe.js/Elements flow would otherwise do client-side.
@@ -153,7 +156,7 @@ src/ApiGateway/
 ```
 Built on **YARP** (`Yarp.ReverseProxy`, Microsoft's own open-source .NET reverse proxy), not AWS API Gateway or any cloud service — stays consistent with this project's local-only/zero-cost constraint. Scaffolded from the `web` (Empty) template rather than `webapi`, since a pure reverse proxy has no business logic of its own — notably no `Microsoft.OpenApi` dependency at all, so no version-pinning gotcha to deal with this time.
 
-**Rate limiting**: `Microsoft.AspNetCore.RateLimiting` (built into ASP.NET Core, no NuGet package needed), configured directly in `Program.cs` — a global `PartitionedRateLimiter`, partitioned per client IP (no real auth yet to key on anything more meaningful), using the Fixed Window algorithm (`RateLimitPartition.GetFixedWindowLimiter`, `QueueLimit: 0` — reject immediately rather than queueing excess requests). Limit/window tunable via `RateLimiting:PermitLimit`/`RateLimiting:WindowSeconds` (code fallback defaults 100/60s; Development overrides to 5/10s for easy manual testing). Rejects with `429` + a `Retry-After` header via `options.OnRejected`. `app.UseRateLimiter()` must run before `app.MapReverseProxy()` in the pipeline, or requests would already be forwarded before ever being checked.
+**Rate limiting**: `Microsoft.AspNetCore.RateLimiting` (built into ASP.NET Core, no NuGet package needed), configured directly in `Program.cs` — a global `PartitionedRateLimiter`, partitioned per client IP (no real auth yet to key on anything more meaningful), using the Fixed Window algorithm (`RateLimitPartition.GetFixedWindowLimiter`, `QueueLimit: 0` — reject immediately rather than queueing excess requests). Limit/window tunable via `RateLimiting:PermitLimit`/`RateLimiting:WindowSeconds` (code fallback defaults 100/60s; Development overrides to 30/10s -- loose enough for normal interactive testing through the frontend, e.g. clicking around across tabs, while still tight enough for `generate-traffic.sh`'s deliberate burst to demonstrate a real `429`). Rejects with `429` + a `Retry-After` header via `options.OnRejected`. `app.UseRateLimiter()` must run before `app.MapReverseProxy()` in the pipeline, or requests would already be forwarded before ever being checked.
 
 Route table: `/events/**` → Event Service (`localhost:5049`), `/bookings/**` + `/queue/**` + `/webhooks/**` + `/seat-updates/**` → Booking Service (`localhost:5290`), `/auth/**` → Auth Service (`localhost:5003`), all via one shared cluster per backend service. Listens on `http://localhost:5269`. `{**catch-all}` in each route's `Match.Path` is YARP's catch-all route parameter — swallows everything after the prefix, so e.g. both `/events/search?keyword=x` and `/events/<guid>` match the same route.
 
@@ -181,6 +184,50 @@ src/AuthService/
 - No new NuGet packages needed for any of this — `System.Security.Cryptography.RSA` is part of the .NET base class library, and `RsaSecurityKey`/`SigningCredentials` were already available transitively via packages both services already referenced.
 
 Login returns distinct messages for "no account with this email" vs. "incorrect password" — a deliberate choice for this project (real systems often return the same message for both, so a caller can't enumerate registered emails by trying logins; not a concern worth the UX cost here). Unique index on `Users.Email` (not just an application-level existence check) is what actually prevents a duplicate account if two registrations for the same email land at the same instant — same reasoning as the Redis TTL lock preventing double-booking, just a plain relational constraint instead of Redis, since this is a single-database concern.
+
+### Frontend structure
+
+```
+frontend/
+  src/pages/AuthPage.tsx           Login/register tabs
+  src/pages/EventsPage.tsx         Search (keyword/date/pagination), event card grid
+  src/pages/EventDetailPage.tsx    Venue/performer info, live ticket list, reserve, queue panel
+  src/pages/BookingsPage.tsx       "My Bookings" -- fetched live from GET /bookings (see below)
+  src/components/BookingCard.tsx   Shared booking summary + Pay button (used inline after a
+                                   reserve, and in My Bookings)
+  src/components/QueuePanel.tsx   Enable/join/poll the virtual waiting queue for one event
+  src/components/Navbar.tsx       Auth state, logout, dark-mode toggle
+  src/context/AuthContext.tsx     JWT in localStorage, decoded client-side for sub/email
+  src/lib/api.ts                  Typed fetch client -- every call goes through the Gateway
+  src/lib/useSeatUpdates.ts       SSE hook backing the live ticket-status badges
+  src/lib/useTheme.ts             Light/dark toggle, persisted to localStorage
+  src/lib/jwt.ts                  Dependency-free JWT payload decode (no signature verification --
+                                   the browser has no way to, and doesn't need to; every backend
+                                   call still carries the raw token for Booking Service to validate)
+```
+Built with Vite + React + TypeScript, **Tailwind CSS v4** + **shadcn/ui** (`npx shadcn@latest init`, Base UI primitives rather than Radix, the "Nova" preset), **TanStack Query** for server state (loading/error/cache, no manual `useState`/`useEffect` per request), **React Router** for pages, **sonner** for toasts.
+
+**Every call goes through the API Gateway** (`http://localhost:5269`, `VITE_API_BASE_URL` in `frontend/.env`), never a service directly — same convention as this project's own `.http` files, so the frontend actually exercises routing/CORS/rate-limiting instead of bypassing them.
+
+**Auth**: JWT stored in `localStorage`, decoded client-side (base64url decode + `JSON.parse`, no library) purely to read `sub`/`email` for display — this is *not* signature verification, which the browser can't do and doesn't need to, since every protected call still sends the raw token and Booking Service is the one that actually validates it.
+
+**Search is submit-triggered, not search-as-you-type**: even at the Gateway's more forgiving 30 requests/10s dev limit (`ApiGateway/appsettings.Development.json`), a keystroke-per-request live search would still burn through it fast on anything more than a short query.
+
+**"My Bookings" is now a real server-backed list** — `GET /bookings` (added once a real frontend needed it, see Booking Service structure above) returns the caller's bookings with each ticket's `EventId`/price; the frontend enriches that with event names via a parallel `GET /events/{id}` per distinct event, the same join a real client would do rather than Booking Service duplicating Event Service's data. This replaced an earlier `localStorage`-backed version (`bookingHistory.ts`, now deleted) that existed only because the endpoint didn't yet — worth knowing if that file's name still turns up in git history.
+- The **"Paid" badge reflects the real `Booking.Status`**, not client-side optimism — it only turns green once `GET /bookings` reports `Confirmed`, which only happens after the Stripe webhook actually processes the payment. A separate, local-only `justPaid` state in `BookingCard.tsx` shows "Payment sent -- awaiting webhook" right after a successful `Pay` call, without pretending that's the same thing as confirmed. This distinction is real, not cosmetic: without `stripe listen` running, a booking can sit at "payment sent" forever, exactly reflecting how the backend actually behaves.
+
+**Live seat status merges two sources**: the REST response's `Ticket.Status` (`Available`/`Booked`, persisted in Postgres) and the SSE stream's ephemeral `"Reserved"` state (which only ever exists in-memory on Booking Service — reserve deliberately never touches Postgres, see the data model note above). `useSeatUpdates` layers the live value over the fetched one per ticket; the fetched value is only ever `Available`/`Booked` since `"Reserved"` can't survive a fresh REST fetch.
+
+**Real gotchas hit and fixed**, in the order they came up:
+- **A corporate npm registry silently broke every install.** The dev machine's global `~/.npmrc` points npm's default registry at an employer's private CodeArtifact repo (unrelated job, unrelated project) with an expired auth token — `npm create vite@latest` failed with `E401`. Fixed with a **project-local `frontend/.npmrc`** (`registry=https://registry.npmjs.org/`), which overrides the global one only inside this folder — the global file was never touched, since it's the developer's real work config, not something this project owns.
+- **`npx shadcn@latest init` wrote a literal `@` folder** (`frontend/@/components/ui/...`) instead of resolving the `@/*` path alias to `src/*` — the CLI couldn't statically resolve `path.resolve(__dirname, './src')` in `vite.config.ts` without the alias *also* being declared directly in `compilerOptions.paths` in the root `tsconfig.json` (not just `tsconfig.app.json`, which it references but apparently doesn't read for this). Fixed by moving the files into `src/` by hand and adding the alias to both tsconfig files; future `shadcn add` calls resolve correctly now.
+- **`Ticket.Status` serializes as a plain number, not a string.** `TicketStatus` has no `JsonStringEnumConverter` configured anywhere in Event Service, so System.Text.Json emits its underlying int (`Available = 0`, `Booked = 1`) — confirmed empirically via `curl` before writing any frontend code. The frontend models this as a `const object` + derived union type (`{ Available: 0, Booked: 1 } as const`), not a TypeScript `enum` — this project's `erasableSyntaxOnly` tsconfig option (a newer Vite/TS default) forbids real `enum`s, since they compile to actual runtime code rather than being fully erased like a type.
+- **The SSE payload is PascalCase, unlike every other response.** `SeatUpdatesController` calls `JsonSerializer.Serialize(message)` directly rather than going through MVC's configured (camelCase) JSON options, so messages arrive as `{"TicketId":"...","Status":"Reserved"}` — the one spot in the whole API that isn't camelCase. `useSeatUpdates` reads the PascalCase fields explicitly rather than assuming the app-wide convention holds.
+- **Dark mode didn't follow the OS setting on its own.** shadcn's Nova preset ships dark-mode CSS variables behind a `.dark` *class* selector (`@custom-variant dark (&:is(.dark *))`), not a `prefers-color-scheme` media query — nothing actually adds that class without a toggle. `useTheme.ts` adds/removes it on `<html>`, seeded from `prefers-color-scheme` on first load and persisted to `localStorage` after that.
+
+**Verified live, not just written**: register → login → JWT decoded and shown in the Navbar; event search (no filters, a keyword match against a venue name specifically, a genuine no-match) and detail lookup (including a 404 for an unknown id); a real reserve → Redis-lock 409 conflict from a second user → 403 ownership check on pay; the virtual queue's `Enable`/`Join`/poll cycle, including the `Admitted` transition (forced via a direct Redis write to avoid waiting out the real 2-minute admission interval, the same "reach into the real backing store to prove a transition" style already used for the ticket-lock-expiry work); and a live SSE-driven badge flip from `Available` to `Reserved` on an open detail page with no refetch. Every error path shown to the user is the real backend message (`"An account with this email already exists."`, `"Incorrect password."`, `"Join the queue for event ... and wait to be admitted before booking."`), not a generic frontend-authored one.
+
+**The full payment loop was verified end to end too**, once `start-all.sh` began auto-starting `stripe listen` (see below): reserve → Pay → real `charge.succeeded`/`payment_intent.succeeded` webhook events delivered to `POST /webhooks/stripe` (watched live in `logs/stripe-listen.log`) → `GET /bookings` reporting `Confirmed` → the ticket's badge reading `Booked` on a fresh page load, not just via SSE. This is the honest version of what the earlier "Paid" flip only approximated before `GET /bookings` existed.
 
 ## Correlation ids
 
@@ -255,7 +302,15 @@ Leave the terminal(s) running while testing; `Ctrl+C` to stop. VS Code's Run/Deb
 
 **`scripts/start-all.sh`** / **`scripts/stop-all.sh`** — bring up all infrastructure (including Grafana/Loki/Tempo) and all four .NET services with one command instead of several terminals, or tear them all down. Each service logs to its own file under `logs/` (gitignored). `stop-all.sh` resolves each service by whichever process is actually bound to its port at stop time, not a PID captured at start — `dotnet run` doesn't exec into the compiled app, it stays running as a separate wrapper process that forks the real app as its own child, so a captured-at-start PID would be the wrapper's, not the one actually holding the port.
 
-**Testing Booking Service's payment flow specifically** additionally needs `stripe listen --forward-to localhost:5290/webhooks/stripe` running in its own terminal (forwards Stripe's webhook events to local — Stripe's servers can't reach `localhost` directly). Without it, `POST /bookings/{id}/pay` still succeeds (Stripe itself processes the payment), but the booking never actually gets confirmed in our own database, since that only happens via the webhook.
+**`start-all.sh` also starts `stripe listen --forward-to localhost:5290/webhooks/stripe`** automatically now, so `POST /bookings/{id}/pay` confirms for real without a separate manual terminal — logged to `logs/stripe-listen.log`. Skipped with a printed warning (not a hard failure) if the `stripe` CLI isn't installed, since everything else works without it; still needs `stripe login` done once beforehand (a one-time interactive step this script can't do for you). Found by command line rather than port, since `stripe listen` doesn't bind one the way the four .NET services do — `pgrep -f "stripe listen --forward-to"`, used by both scripts to find/kill a stale instance.
+
+**Frontend**, from `frontend/`:
+```bash
+cd frontend
+npm install   # only needed once per clone, or after package.json changes
+npm run dev
+```
+Listens on `http://localhost:5173` (Vite's default, already in the Gateway's CORS allowed-origins config). Needs the Gateway (and everything it proxies to) already running — it never talks to a service directly. `frontend/.npmrc` pins this folder to the public npm registry regardless of any machine-wide registry override elsewhere (see the gotcha in Frontend structure, above).
 
 ## Deployment
 
