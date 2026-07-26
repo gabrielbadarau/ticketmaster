@@ -48,11 +48,6 @@ services:
 
   tempo:
     image: grafana/tempo:2.6.0
-    # The image runs as a non-root user by default, which can't write into the
-    # named volume below (created root-owned). Local-only dev, so running as
-    # root to sidestep the permission mismatch is fine -- same reasoning as
-    # disabling auth on Elasticsearch/Grafana in this compose file.
-    user: "0:0"
     command: ["-config.file=/etc/tempo/tempo-config.yaml"]
     ports:
       - "3200:3200"   # Tempo's own query API, used by Grafana
